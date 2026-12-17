@@ -1,8 +1,11 @@
 //! Git hooks that review a commit or a push as it leaves the checkout.
-//! `hooks install` writes one small script per hook. Git runs it, and it calls
+//! `hooks install` writes one small script per hook, or adds Proofline to the
+//! configuration of the hook manager that runs the hook. Either calls
 //! `hook run`, which reviews exactly what the commit or push adds and applies
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
+
+mod managers;
 
 use std::io::IsTerminal as _;
 use std::path::Path;
@@ -101,10 +104,24 @@ pub(crate) struct HooksArgs {
 
 #[derive(Debug, Subcommand)]
 enum HooksAction {
-    /// Write hook scripts into this repository's hooks directory.
-    Install(Selection),
+    /// Write hook scripts into this repository's hooks directory, or add
+    /// Proofline to the configuration of pre-commit, prek or lefthook when
+    /// one of them runs the hook.
+    Install(InstallArgs),
     /// Remove the hook scripts `hooks install` wrote.
     Uninstall(Selection),
+}
+
+#[derive(Debug, Args)]
+struct InstallArgs {
+    #[command(flatten)]
+    selection: Selection,
+    /// Write a hook manager's configuration change without asking.
+    #[arg(long, conflicts_with = "print")]
+    yes: bool,
+    /// Show a hook manager's configuration change and write nothing.
+    #[arg(long)]
+    print: bool,
 }
 
 /// Which hooks to act on; neither flag means both.
@@ -154,30 +171,85 @@ enum HookAction {
 
 pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
     let here = Path::new(".");
-    match args.action {
-        HooksAction::Install(selection) => {
-            // Husky, lefthook and shared hook directories own their scripts.
-            if let Some(path) = git::config(here, "core.hooksPath").await? {
-                for hook in selection.hooks() {
-                    say(&format!(
-                        "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
-                        one_line(&path),
-                        hook.name(),
-                        hook.line()
-                    ));
+    let (selection, mode) = match &args.action {
+        HooksAction::Install(install) => (
+            &install.selection,
+            Some(if install.print {
+                managers::Mode::Print
+            } else if install.yes {
+                managers::Mode::Yes
+            } else {
+                managers::Mode::Ask
+            }),
+        ),
+        HooksAction::Uninstall(selection) => (selection, None),
+    };
+    let hooks = selection.hooks();
+    let dir = git::hooks_dir(here).await?;
+    if let Some(path) = git::config(here, "core.hooksPath").await? {
+        // Husky 9 points Git at `.husky/_`, whose runner `h` runs `.husky/NAME`,
+        // a plain script this CLI can write.
+        if dir.file_name().is_some_and(|name| name == "_")
+            && tokio::fs::try_exists(dir.join("h")).await.unwrap_or(false)
+            && let Some(husky) = dir.parent()
+        {
+            for hook in hooks {
+                if mode.is_some() {
+                    install(husky, hook).await?;
+                } else {
+                    uninstall(husky, hook).await?;
                 }
-                return Ok(());
             }
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                install(&dir, hook).await?;
+            return Ok(());
+        }
+        if mode.is_some() {
+            // A shared hooks directory owns its scripts.
+            for hook in hooks {
+                say(&format!(
+                    "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
+                    one_line(&path),
+                    hook.name(),
+                    hook.line()
+                ));
+            }
+            return Ok(());
+        }
+    }
+    let mut managed: Vec<(managers::Tool, Vec<Hook>)> = Vec::new();
+    for hook in hooks {
+        match managers::owner(here, &dir, hook).await {
+            Some(tool) => match managed.iter_mut().find(|(owner, _)| *owner == tool) {
+                Some((_, owned)) => owned.push(hook),
+                None => managed.push((tool, vec![hook])),
+            },
+            None if mode.is_some() => install(&dir, hook).await?,
+            None => uninstall(&dir, hook).await?,
+        }
+    }
+    for (tool, hooks) in managed {
+        if let Some(mode) = mode {
+            managers::configure(here, tool, &hooks, mode).await?;
+            continue;
+        }
+        for hook in &hooks {
+            // pre-commit keeps the script it replaced as NAME.legacy, and runs it.
+            let legacy = dir.join(format!("{}.legacy", hook.name()));
+            if tokio::fs::read(&legacy)
+                .await
+                .is_ok_and(|existing| existing == hook.script().as_bytes())
+            {
+                tokio::fs::remove_file(&legacy)
+                    .await
+                    .with_context(|| format!("could not remove {}", legacy.display()))?;
+                say(&format!(
+                    "Removed the {} hook at {}.",
+                    hook.name(),
+                    legacy.display()
+                ));
             }
         }
-        HooksAction::Uninstall(selection) => {
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                uninstall(&dir, hook).await?;
-            }
+        if let Some(note) = managers::uninstall_note(here, tool, &hooks).await {
+            say(&note);
         }
     }
     Ok(())

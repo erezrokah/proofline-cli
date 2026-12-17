@@ -588,6 +588,35 @@ pub async fn unpushed_branches(dir: &Path, remote: &str, except: &[String]) -> V
     unpushed
 }
 
+/// The checkout's top-level directory.
+pub async fn top_level(dir: &Path) -> Result<String, GitError> {
+    line_in(dir, &["rev-parse", "--show-toplevel"]).await
+}
+
+/// The commands of Git's configuration-based hooks (`hook.NAME.command`, Git
+/// 2.54 and later) that run for `event`.
+pub async fn config_hook_commands(dir: &Path, event: &str) -> Vec<String> {
+    let Ok(events) = line_in(dir, &["config", "--get-regexp", r"^hook\..*\.event$"]).await else {
+        return Vec::new();
+    };
+    let mut commands = Vec::new();
+    for line in events.lines() {
+        let Some((key, value)) = line.split_once(' ') else {
+            continue;
+        };
+        if value != event {
+            continue;
+        }
+        let Some(name) = key.strip_suffix(".event") else {
+            continue;
+        };
+        if let Ok(Some(command)) = config(dir, &format!("{name}.command")).await {
+            commands.push(command);
+        }
+    }
+    commands
+}
+
 /// The full repository path of the remote.
 pub async fn repository(remote: &str) -> Result<String, GitError> {
     Ok(remote_repository(remote).await?.full_name)
