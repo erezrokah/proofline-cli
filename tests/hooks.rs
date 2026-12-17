@@ -212,6 +212,12 @@ impl Checkout {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.temporary.path().join("gitconfig"))
             .env_remove("PROOFLINE_HOOK");
+        // A suite run from a pre-commit hook must not read as a push.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("PRE_COMMIT") {
+                command.env_remove(name);
+            }
+        }
     }
 
     async fn git(&self, args: &[&str]) -> String {
@@ -233,15 +239,26 @@ impl Checkout {
     }
 
     async fn proofline(&self, origin: &str, args: &[&str], stdin: &str) -> Output {
+        self.proofline_with(origin, args, stdin, &[]).await
+    }
+
+    async fn proofline_with(
+        &self,
+        origin: &str,
+        args: &[&str],
+        stdin: &str,
+        variables: &[(&str, &str)],
+    ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        self.environment(&mut command);
         command
+            .envs(variables.iter().copied())
             .env("PROOFLINE_TOKEN", TOKEN)
             .args(["--base-url", origin, "--org", ORG])
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        self.environment(&mut command);
         let mut child = command.spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut input, stdin.as_bytes())
@@ -744,6 +761,199 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
     );
 }
 
+/// pre-commit's variables for a push of `branch` from `from` to `to`.
+fn pre_commit_push<'a>(
+    branch: &'a str,
+    from: Option<&'a str>,
+    to: Option<&'a str>,
+) -> Vec<(&'static str, &'a str)> {
+    let mut variables = vec![
+        ("PRE_COMMIT", "1"),
+        ("PRE_COMMIT_LOCAL_BRANCH", branch),
+        ("PRE_COMMIT_REMOTE_BRANCH", branch),
+        ("PRE_COMMIT_REMOTE_NAME", "origin"),
+        ("PRE_COMMIT_REMOTE_URL", "https://github.com/acme/web.git"),
+    ];
+    variables.extend(from.map(|from| ("PRE_COMMIT_FROM_REF", from)));
+    variables.extend(to.map(|to| ("PRE_COMMIT_TO_REF", to)));
+    variables
+}
+
+async fn pre_push_with(checkout: &Checkout, origin: &str, variables: &[(&str, &str)]) -> Output {
+    checkout
+        .proofline_with(origin, &["hook", "run", "pre-push"], "", variables)
+        .await
+}
+
+/// pre-commit and prek keep Git's ref lines from the hook and describe the
+/// push in variables instead.
+#[tokio::test]
+async fn a_push_through_pre_commit_is_reviewed_from_its_variables() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.mode", "block"])
+        .await;
+    let variables = pre_commit_push("refs/heads/main", Some(&checkout.base), Some(&head));
+    let output = pre_push_with(&checkout, &origin, &variables).await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Proofline reviewed main"), "{text}");
+    assert!(
+        text.contains("blocked this push: a finding at or above SERIOUS"),
+        "{text}"
+    );
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0]["base_commit_sha"], checkout.base);
+    assert_eq!(uploads[0]["trigger_source"], "HOOK_PRE_PUSH");
+    assert!(
+        uploads[0]["patch"]
+            .as_str()
+            .unwrap()
+            .contains("+fn main() { pushed() }")
+    );
+}
+
+/// pre-commit names the parent of a new branch's first new commit. When the
+/// branch merged the default branch, that base would add the merged changes
+/// to the review, so the base is the merge-base, as with Git's own lines.
+#[tokio::test]
+async fn a_new_branch_through_pre_commit_is_reviewed_against_its_merge_base() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    checkout.git(&["switch", "-q", "-c", "feature"]).await;
+    checkout.commit("feature.rs", "fn feature() {}\n").await;
+    checkout.git(&["switch", "-q", "main"]).await;
+    let upstream = checkout.commit("upstream.rs", "fn upstream() {}\n").await;
+    checkout
+        .git(&["update-ref", "refs/remotes/origin/main", &upstream])
+        .await;
+    checkout.git(&["switch", "-q", "feature"]).await;
+    checkout.git(&["merge", "-q", "--no-edit", "main"]).await;
+    let head = checkout.git(&["rev-parse", "HEAD"]).await;
+    let variables = pre_commit_push("refs/heads/feature", Some(&checkout.base), Some(&head));
+    let output = pre_push_with(&checkout, &origin, &variables).await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0]["base_commit_sha"], upstream.as_str());
+    let patch = uploads[0]["patch"].as_str().unwrap();
+    assert!(patch.contains("+fn feature() {}"), "{patch}");
+    assert!(!patch.contains("upstream"), "{patch}");
+}
+
+/// For the first push of a repository, prek names only the commit pushed and
+/// pre-commit only the branches. Either is read like a new branch, which
+/// needs a base on the remote.
+#[tokio::test]
+async fn a_first_push_through_pre_commit_or_prek_is_read_as_a_new_branch() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let head = checkout.git(&["rev-parse", "HEAD"]).await;
+    checkout
+        .git(&["update-ref", "-d", "refs/remotes/origin/HEAD"])
+        .await;
+    checkout
+        .git(&["update-ref", "-d", "refs/remotes/origin/main"])
+        .await;
+    let prek = pre_commit_push("refs/heads/main", None, Some(&head));
+    let pre_commit = pre_commit_push("refs/heads/main", None, None);
+    for variables in [prek, pre_commit] {
+        let output = pre_push_with(&checkout, &origin, &variables).await;
+        let text = stderr(&output);
+        assert!(output.status.success(), "{text}");
+        assert!(text.contains("no base to review against"), "{text}");
+        assert!(!text.contains("stages: [pre-push]"), "{text}");
+    }
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
+/// pre-commit names only the first ref of a push, so a tag named first hides
+/// the branches pushed with it.
+#[tokio::test]
+async fn a_tag_named_first_by_pre_commit_leaves_the_push_unreviewed() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { tagged() }\n")
+        .await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let variables = pre_commit_push("refs/tags/v1", Some(&checkout.base), Some(&head));
+    let output = pre_push_with(&checkout, &origin, &variables).await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("pre-commit passed only a tag, so the branches pushed with it cannot be reviewed. Push the branch first, then the tag"),
+        "{text}"
+    );
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
+/// Other local branches the remote lacks may be in the same push, which the
+/// hook cannot see. It names them rather than read as a complete review.
+#[tokio::test]
+async fn branches_pre_commit_did_not_pass_are_named() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "WARNING", false).await;
+    checkout.git(&["switch", "-q", "-c", "topic"]).await;
+    checkout.commit("topic.rs", "fn topic() {}\n").await;
+    checkout.git(&["switch", "-q", "main"]).await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    let variables = pre_commit_push("refs/heads/main", Some(&checkout.base), Some(&head));
+    let output = pre_push_with(&checkout, &origin, &variables).await;
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(
+        text.contains("pre-commit passes the hook only the first branch of a push. If this push also includes topic, Proofline did not review it."),
+        "{text}"
+    );
+    assert_eq!(uploads.lock().unwrap().len(), 1);
+
+    // prek says so too, and a branch the remote has is not named.
+    checkout
+        .git(&["update-ref", "refs/remotes/origin/topic", "topic"])
+        .await;
+    let mut variables = variables;
+    variables.push(("PREK_HOOK_STAGE", "pre-push"));
+    let output = pre_push_with(&checkout, &origin, &variables).await;
+    let text = stderr(&output);
+    assert!(
+        !text.contains("passes the hook only the first branch"),
+        "{text}"
+    );
+}
+
+/// Run by hand or at another stage, pre-commit names no push: that is a gap,
+/// never a clean push.
+#[tokio::test]
+async fn pre_commit_without_a_push_leaves_it_unreviewed() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let output = pre_push_with(&checkout, &origin, &[("PRE_COMMIT", "1")]).await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("could not review this push"), "{text}");
+    assert!(text.contains("stages: [pre-push]"), "{text}");
+    assert!(uploads.lock().unwrap().is_empty());
+}
+
 /// Real pushes through the installed hook: the destination ref, not the
 /// source, says whether a line is a branch to review or a tag to skip.
 #[tokio::test]
@@ -922,4 +1132,102 @@ async fn the_pre_commit_framework_preserves_selection_policy_and_existing_config
     let blocked = checkout.pre_commit(&complete).await;
     assert_eq!(blocked.status.code(), Some(1), "{blocked:?}");
     assert!(String::from_utf8_lossy(&blocked.stdout).contains("a finding at or above SERIOUS"));
+}
+
+/// A real `git push` through pre-commit's pre-push stage: the hook reads the
+/// push from pre-commit's variables, and names the branch pre-commit did not
+/// pass.
+#[tokio::test]
+#[ignore = "requires official pre-commit >=3.2.0 on PATH; run this suite with --include-ignored"]
+async fn a_git_push_through_the_pre_commit_framework_is_reviewed() {
+    let checkout = Checkout::new().await;
+    let remote = checkout.temporary.path().join("remote.git");
+    checkout
+        .git(&["init", "-q", "--bare", remote.to_str().unwrap()])
+        .await;
+    checkout
+        .git(&[
+            "remote",
+            "set-url",
+            "--push",
+            "origin",
+            remote.to_str().unwrap(),
+        ])
+        .await;
+    let config = checkout
+        .commit(
+            ".pre-commit-config.yaml",
+            "repos:\n  - repo: local\n    hooks:\n      - id: proofline-pre-push\n        name: Proofline\n        entry: proofline hook run pre-push\n        language: system\n        stages: [pre-push]\n        minimum_pre_commit_version: '3.2.0'\n        pass_filenames: false\n        always_run: true\n        require_serial: true\n        verbose: true\n",
+        )
+        .await;
+    checkout
+        .git(&["push", "-q", "--no-verify", "origin", "main"])
+        .await;
+    checkout
+        .git(&["update-ref", "refs/remotes/origin/main", &config])
+        .await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.mode", "block"])
+        .await;
+    checkout.git(&["switch", "-q", "-c", "topic"]).await;
+    checkout.commit("topic.rs", "fn topic() {}\n").await;
+    checkout.git(&["switch", "-q", "main"]).await;
+    checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    let bin = checkout.temporary.path().join("bin");
+    tokio::fs::create_dir_all(&bin).await.unwrap();
+    tokio::fs::copy(
+        env!("CARGO_BIN_EXE_proofline"),
+        bin.join(format!("proofline{}", std::env::consts::EXE_SUFFIX)),
+    )
+    .await
+    .unwrap();
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .unwrap();
+    let cache = checkout.temporary.path().join("pre-commit-cache");
+    let mut install = Command::new("pre-commit");
+    install
+        .args(["install", "--hook-type", "pre-push"])
+        .env("PATH", &path)
+        .env("PRE_COMMIT_HOME", &cache);
+    checkout.environment(&mut install);
+    let installed = install
+        .output()
+        .await
+        .expect("install official pre-commit >=3.2.0 on PATH to run the framework integration");
+    assert!(installed.status.success(), "{installed:?}");
+
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let mut push = Command::new("git");
+    push.current_dir(checkout.root())
+        .args(["push", "origin", "main", "topic"])
+        .env("PATH", &path)
+        .env("PRE_COMMIT_HOME", &cache)
+        .env("PROOFLINE_BASE_URL", &origin)
+        .env("PROOFLINE_ORGANIZATION_ID", ORG)
+        .env("PROOFLINE_TOKEN", TOKEN)
+        .stdin(std::process::Stdio::null());
+    checkout.environment(&mut push);
+    let output = push.output().await.unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        stderr(&output)
+    );
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("blocked this push: a finding at or above SERIOUS"),
+        "{text}"
+    );
+    assert!(
+        text.contains("If this push also includes topic, Proofline did not review it."),
+        "{text}"
+    );
+    let uploads = uploads.lock().unwrap();
+    assert_eq!(uploads.len(), 1);
+    assert_eq!(uploads[0]["base_commit_sha"], config.as_str());
 }

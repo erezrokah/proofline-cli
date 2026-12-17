@@ -4,6 +4,7 @@
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
+use std::io::IsTerminal as _;
 use std::path::Path;
 use std::time::Duration;
 
@@ -357,11 +358,109 @@ fn pushed_refs(input: &str) -> anyhow::Result<Vec<PushedRef>> {
     Ok(refs)
 }
 
+/// The one push pre-commit and prek describe to a pre-push hook. They keep
+/// Git's ref lines from the hook and set these variables instead, for the
+/// first branch of the push only.
+#[derive(Debug, Default)]
+struct PreCommitPush {
+    /// Which of the two ran the hook, for the messages.
+    tool: &'static str,
+    from_ref: Option<String>,
+    to_ref: Option<String>,
+    local_branch: Option<String>,
+    remote_branch: Option<String>,
+    remote_name: Option<String>,
+    remote_url: Option<String>,
+}
+
+impl PreCommitPush {
+    fn from_env() -> Option<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        (var("PRE_COMMIT").as_deref() == Some("1")).then(|| Self {
+            tool: if var("PREK_HOOK_STAGE").is_some() {
+                "prek"
+            } else {
+                "pre-commit"
+            },
+            from_ref: var("PRE_COMMIT_FROM_REF"),
+            to_ref: var("PRE_COMMIT_TO_REF"),
+            local_branch: var("PRE_COMMIT_LOCAL_BRANCH"),
+            remote_branch: var("PRE_COMMIT_REMOTE_BRANCH"),
+            remote_name: var("PRE_COMMIT_REMOTE_NAME"),
+            remote_url: var("PRE_COMMIT_REMOTE_URL"),
+        })
+    }
+}
+
+/// What a pre-push hook learns about the push.
+#[derive(Debug, PartialEq, Eq)]
+enum PushInput {
+    /// Every ref the push creates or updates, from Git's own lines.
+    Refs(Vec<PushedRef>),
+    /// The first ref of the push, which is all pre-commit and prek pass on.
+    FirstOnly(PushedRef),
+    /// The hook manager kept the push from the hook, and how to fix that.
+    Hidden(String),
+}
+
+/// Git's ref lines decide when the hook has them. `stdin` is `None` when it
+/// is a terminal, which Git never gives a pre-push hook: reading it would
+/// wait for the developer to type.
+fn push_input(
+    stdin: Option<&str>,
+    pre_commit: Option<&PreCommitPush>,
+) -> anyhow::Result<PushInput> {
+    if let Some(lines) = stdin.filter(|lines| !lines.trim().is_empty()) {
+        return pushed_refs(lines).map(PushInput::Refs);
+    }
+    if let Some(push) = pre_commit {
+        let tool = push.tool;
+        let Some(remote_ref) = &push.remote_branch else {
+            return Ok(PushInput::Hidden(format!(
+                "{tool} ran the hook without the pushed commits. Give the hook `stages: [pre-push]` and let `git push` run it"
+            )));
+        };
+        // A tag can come first, and then the branches pushed with it cannot
+        // be seen. A tag on its own whose commits the remote has does not run
+        // the hook at all.
+        if remote_ref.starts_with("refs/tags/") {
+            return Ok(PushInput::Hidden(format!(
+                "{tool} passed only a tag, so the branches pushed with it cannot be reviewed. Push the branch first, then the tag"
+            )));
+        }
+        let zero = || "0".repeat(40);
+        let (local, remote_sha) = match (&push.from_ref, &push.to_ref, &push.local_branch) {
+            // For a new branch, pre-commit names the parent of its first new commit.
+            (Some(from_ref), Some(to_ref), _) => (to_ref, from_ref.clone()),
+            // For a push from a root commit, prek names only the commit pushed
+            // and pre-commit only the branches.
+            (None, Some(to_ref), _) => (to_ref, zero()),
+            (None, None, Some(local_branch)) => (local_branch, zero()),
+            _ => {
+                return Ok(PushInput::Hidden(format!(
+                    "{tool} ran the hook without the pushed commits. Give the hook `stages: [pre-push]` and let `git push` run it"
+                )));
+            }
+        };
+        return Ok(PushInput::FirstOnly(PushedRef {
+            remote_ref: remote_ref.clone(),
+            local_sha: local.clone(),
+            remote_sha,
+        }));
+    }
+    if stdin.is_none() {
+        return Ok(PushInput::Hidden(
+            "Git's push input did not reach the hook. If lefthook runs it, set `use_stdin: true` on the Proofline command".to_owned(),
+        ));
+    }
+    Ok(PushInput::Refs(Vec::new()))
+}
+
 /// What one hook reviews: the staged patch, or one pushed branch.
 #[derive(Debug)]
 struct Subject {
     label: String,
-    changes: Result<LocalChanges, git::GitError>,
+    changes: Result<LocalChanges, String>,
 }
 
 /// What one subject came to.
@@ -381,44 +480,107 @@ enum Report {
 }
 
 /// The subjects to review, and how many pushed branches were left out.
-async fn subjects(hook: Hook, here: &Path, remote: &str) -> anyhow::Result<(Vec<Subject>, usize)> {
+/// What one hook run reviews, and what it knows it left out.
+#[derive(Debug, Default)]
+struct Push {
+    subjects: Vec<Subject>,
+    /// Branches over [`MAX_PUSH_REFS`], which are not reviewed.
+    skipped: usize,
+    /// Local branches the remote lacks commits of, when the hook manager
+    /// passed only the first ref: the push may include them.
+    unseen: Vec<String>,
+    /// The hook manager that passed only the first ref.
+    tool: Option<&'static str>,
+}
+
+async fn subjects(
+    hook: Hook,
+    here: &Path,
+    remote: &str,
+    pre_commit: Option<&PreCommitPush>,
+) -> anyhow::Result<Push> {
     match hook {
-        Hook::PreCommit => Ok((
-            vec![Subject {
+        Hook::PreCommit => Ok(Push {
+            subjects: vec![Subject {
                 label: "the staged changes".to_owned(),
-                changes: git::local_changes(here, remote, LocalSelection::Staged, None).await,
+                changes: git::local_changes(here, remote, LocalSelection::Staged, None)
+                    .await
+                    .map_err(|error| error.to_string()),
             }],
-            0,
-        )),
+            ..Push::default()
+        }),
         Hook::PrePush => {
             let mut input = String::new();
-            tokio::io::stdin()
-                .read_to_string(&mut input)
-                .await
-                .context("could not read Git's pre-push input")?;
-            let pushed = pushed_refs(&input)?;
+            let terminal = std::io::stdin().is_terminal();
+            if !terminal {
+                tokio::io::stdin()
+                    .read_to_string(&mut input)
+                    .await
+                    .context("could not read Git's pre-push input")?;
+            }
+            let (pushed, first_only) = match push_input((!terminal).then_some(&*input), pre_commit)?
+            {
+                PushInput::Refs(pushed) => (pushed, false),
+                PushInput::FirstOnly(pushed) => (vec![pushed], true),
+                PushInput::Hidden(reason) => {
+                    return Ok(Push {
+                        subjects: vec![Subject {
+                            label: "this push".to_owned(),
+                            changes: Err(reason),
+                        }],
+                        ..Push::default()
+                    });
+                }
+            };
             let skipped = pushed.len().saturating_sub(MAX_PUSH_REFS);
             let mut subjects = Vec::new();
+            let mut reviewed = Vec::new();
             for pushed in pushed.into_iter().take(MAX_PUSH_REFS) {
-                let base = if is_zero(&pushed.remote_sha) {
-                    git::new_branch_base(here, remote, &pushed.local_sha).await
-                } else {
-                    Ok(pushed.remote_sha)
-                };
-                let changes = match base {
-                    Ok(base) => git::range_changes(here, &base, &pushed.local_sha).await,
-                    Err(error) => Err(error),
-                };
+                let branch = pushed
+                    .remote_ref
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(&pushed.remote_ref)
+                    .to_owned();
+                let changes = async {
+                    let local = match git::commit_sha(&pushed.local_sha) {
+                        Ok(sha) => sha,
+                        Err(_) => git::resolve(here, &pushed.local_sha).await?,
+                    };
+                    // pre-commit's base for a new branch is the parent of its
+                    // first new commit; Git's lines leave the base to this CLI,
+                    // which uses the merge-base with the default branch. Use
+                    // the same base whichever ran the hook.
+                    let new_branch = is_zero(&pushed.remote_sha)
+                        || (first_only && !git::has_remote_branch(here, remote, &branch).await);
+                    let base = if new_branch {
+                        match git::new_branch_base(here, remote, &local).await {
+                            Err(_) if !is_zero(&pushed.remote_sha) => pushed.remote_sha,
+                            base => base?,
+                        }
+                    } else {
+                        pushed.remote_sha
+                    };
+                    git::range_changes(here, &base, &local).await
+                }
+                .await
+                .map_err(|error| error.to_string());
+                reviewed.push(branch.clone());
                 subjects.push(Subject {
-                    label: pushed
-                        .remote_ref
-                        .strip_prefix("refs/heads/")
-                        .unwrap_or(&pushed.remote_ref)
-                        .to_owned(),
+                    label: branch,
                     changes,
                 });
             }
-            Ok((subjects, skipped))
+            let unseen = if first_only {
+                git::unpushed_branches(here, remote, &reviewed).await
+            } else {
+                Vec::new()
+            };
+            Ok(Push {
+                subjects,
+                skipped,
+                unseen,
+                tool: pre_commit.map(|push| push.tool),
+            })
         }
     }
 }
@@ -441,18 +603,29 @@ pub(crate) async fn run(
     let here = Path::new(".");
     let settings = settings(here, hook).await?;
     let deadline = tokio::time::Instant::now() + settings.timeout;
+    let pre_commit = (hook == Hook::PrePush)
+        .then(PreCommitPush::from_env)
+        .flatten();
+    let pre_commit = pre_commit.as_ref();
     // Git passes a pre-push hook the remote's name and URL; the URL names the
     // repository even when the push goes to a URL rather than a remote.
-    let remote = args.first().map_or("origin", String::as_str);
+    let remote = args
+        .first()
+        .or_else(|| pre_commit.and_then(|push| push.remote_name.as_ref()))
+        .map_or("origin", String::as_str);
     let repository = RepositoryArgs {
-        repo: args.get(1).filter(|url| url.contains(':')).cloned(),
+        repo: args
+            .get(1)
+            .or_else(|| pre_commit.and_then(|push| push.remote_url.as_ref()))
+            .filter(|url| url.contains(':'))
+            .cloned(),
         source_provider,
         remote: remote.to_owned(),
     };
-    let (subjects, skipped) = subjects(hook, here, remote).await?;
+    let push = subjects(hook, here, remote, pre_commit).await?;
     let mut reports = Vec::new();
     let mut api: Option<Result<Api, String>> = None;
-    for subject in subjects {
+    for subject in push.subjects {
         let report = match ready(subject.changes) {
             Err(report) => report,
             Ok(changes) => {
@@ -476,13 +649,20 @@ pub(crate) async fn run(
         };
         reports.push((subject.label, report));
     }
-    Ok(conclude(hook, &settings, &reports, skipped))
+    let note = unseen_note(push.tool, &push.unseen);
+    Ok(conclude(
+        hook,
+        &settings,
+        &reports,
+        push.skipped,
+        note.as_deref(),
+    ))
 }
 
 /// The changes, once they are known to need a review and pass the local
 /// refusals that run before any upload.
-fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
-    let changes = changes.map_err(|error| Report::Unreviewed(error.to_string()))?;
+fn ready(changes: Result<LocalChanges, String>) -> Result<LocalChanges, Report> {
+    let changes = changes.map_err(Report::Unreviewed)?;
     if changes.files() == 0 {
         return Err(Report::Nothing);
     }
@@ -627,6 +807,19 @@ fn blocking_reasons(settings: &Settings, failing: bool, gap: bool) -> Vec<String
     reasons
 }
 
+/// Names the branches a push may include that the hook manager did not pass.
+/// They are not a gap: most pushes carry one branch, and treating every such
+/// push as incomplete would block it under `onIncomplete=block`.
+fn unseen_note(tool: Option<&str>, unseen: &[String]) -> Option<String> {
+    let tool = tool?;
+    (!unseen.is_empty()).then(|| {
+        format!(
+            "{tool} passes the hook only the first branch of a push. If this push also includes {}, Proofline did not review it.",
+            unseen.join(", ")
+        )
+    })
+}
+
 /// Prints each report and applies the exit policy of [`blocking_reasons`].
 /// A skipped branch, an unreviewed subject and a review short of complete are
 /// each a gap. No answer from a model sets the exit code.
@@ -635,6 +828,7 @@ fn conclude(
     settings: &Settings,
     reports: &[(String, Report)],
     skipped: usize,
+    note: Option<&str>,
 ) -> Verdict {
     let action = hook.action();
     let mut gap = skipped > 0;
@@ -668,6 +862,9 @@ fn conclude(
         say(&format!(
             "Proofline reviews at most {MAX_PUSH_REFS} branches per push, so {skipped} more were not reviewed."
         ));
+    }
+    if let Some(note) = note {
+        say(note);
     }
     let reasons = blocking_reasons(settings, failing, gap);
     if !reasons.is_empty() {
@@ -870,9 +1067,142 @@ mod tests {
     #[test]
     fn skipped_branches_leave_a_push_without_a_complete_review() {
         let block = settings(Mode::Warn, Severity::Serious, Mode::Block);
-        assert_eq!(conclude(Hook::PrePush, &block, &[], 1), Verdict::Blocked);
+        assert_eq!(
+            conclude(Hook::PrePush, &block, &[], 1, None),
+            Verdict::Blocked
+        );
         let warn = settings(Mode::Warn, Severity::Serious, Mode::Warn);
-        assert_eq!(conclude(Hook::PrePush, &warn, &[], 1), Verdict::Done);
+        assert_eq!(conclude(Hook::PrePush, &warn, &[], 1, None), Verdict::Done);
+    }
+
+    fn main_ref(local_sha: &str, remote_sha: &str) -> PushedRef {
+        PushedRef {
+            remote_ref: "refs/heads/main".to_owned(),
+            local_sha: local_sha.to_owned(),
+            remote_sha: remote_sha.to_owned(),
+        }
+    }
+
+    /// pre-commit's variables for a push of `main` from `a` to `b`.
+    fn pre_commit_push() -> PreCommitPush {
+        PreCommitPush {
+            tool: "pre-commit",
+            from_ref: Some("a".repeat(40)),
+            to_ref: Some("b".repeat(40)),
+            local_branch: Some("refs/heads/main".to_owned()),
+            remote_branch: Some("refs/heads/main".to_owned()),
+            ..PreCommitPush::default()
+        }
+    }
+
+    fn hidden(input: PushInput) -> String {
+        match input {
+            PushInput::Hidden(reason) => reason,
+            other => panic!("expected a hidden push, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn git_lines_win_over_a_hook_managers_variables() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        let lines = format!("refs/heads/main {b} refs/heads/main {a}\n");
+        assert_eq!(
+            push_input(Some(&lines), Some(&pre_commit_push())).unwrap(),
+            PushInput::Refs(vec![main_ref(&b, &a)])
+        );
+    }
+
+    #[test]
+    fn pre_commit_variables_name_the_first_branch_only() {
+        let (a, b) = ("a".repeat(40), "b".repeat(40));
+        assert_eq!(
+            push_input(Some(""), Some(&pre_commit_push())).unwrap(),
+            PushInput::FirstOnly(main_ref(&b, &a))
+        );
+        // A terminal on stdin does not stop the variables from being read.
+        assert_eq!(
+            push_input(None, Some(&pre_commit_push())).unwrap(),
+            PushInput::FirstOnly(main_ref(&b, &a))
+        );
+    }
+
+    #[test]
+    fn a_push_from_a_root_commit_is_read_as_a_new_branch() {
+        let (b, zero) = ("b".repeat(40), "0".repeat(40));
+        // prek names the commit pushed.
+        let prek = PreCommitPush {
+            tool: "prek",
+            from_ref: None,
+            ..pre_commit_push()
+        };
+        assert_eq!(
+            push_input(Some(""), Some(&prek)).unwrap(),
+            PushInput::FirstOnly(main_ref(&b, &zero))
+        );
+        // pre-commit names only the branches.
+        let pre_commit = PreCommitPush {
+            from_ref: None,
+            to_ref: None,
+            ..pre_commit_push()
+        };
+        assert_eq!(
+            push_input(Some(""), Some(&pre_commit)).unwrap(),
+            PushInput::FirstOnly(main_ref("refs/heads/main", &zero))
+        );
+    }
+
+    #[test]
+    fn a_tag_named_first_leaves_the_push_unreviewed() {
+        let tag = PreCommitPush {
+            tool: "prek",
+            remote_branch: Some("refs/tags/v1".to_owned()),
+            ..pre_commit_push()
+        };
+        let reason = hidden(push_input(Some(""), Some(&tag)).unwrap());
+        assert!(reason.starts_with("prek passed only a tag"), "{reason}");
+        assert!(
+            reason.contains("Push the branch first, then the tag"),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn pre_commit_without_a_push_leaves_it_unreviewed() {
+        // Run by hand, or at a stage other than pre-push.
+        let manual = PreCommitPush {
+            tool: "pre-commit",
+            ..PreCommitPush::default()
+        };
+        let reason = hidden(push_input(Some(""), Some(&manual)).unwrap());
+        assert!(reason.contains("stages: [pre-push]"), "{reason}");
+    }
+
+    #[test]
+    fn a_terminal_on_stdin_is_never_read() {
+        // lefthook without use_stdin leaves the developer's terminal as input.
+        let reason = hidden(push_input(None, None).unwrap());
+        assert!(reason.contains("use_stdin: true"), "{reason}");
+    }
+
+    #[test]
+    fn an_up_to_date_push_has_nothing_to_review() {
+        // Git runs the hook with no lines when the remote already has everything.
+        assert_eq!(
+            push_input(Some(""), None).unwrap(),
+            PushInput::Refs(Vec::new())
+        );
+    }
+
+    #[test]
+    fn branches_a_hook_manager_did_not_pass_are_named() {
+        assert_eq!(unseen_note(Some("pre-commit"), &[]), None);
+        assert_eq!(unseen_note(None, &["topic".to_owned()]), None);
+        let note = unseen_note(Some("prek"), &["topic".to_owned(), "fix".to_owned()]).unwrap();
+        assert!(
+            note.starts_with("prek passes the hook only the first branch"),
+            "{note}"
+        );
+        assert!(note.contains("also includes topic, fix,"), "{note}");
     }
 
     #[test]

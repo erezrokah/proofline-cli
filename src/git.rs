@@ -64,7 +64,7 @@ pub struct PushedChange {
 
 /// The one commit `revision` names in the checkout at `dir`. A revision
 /// that starts with `-` would be read as an option, so it is refused.
-async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
+pub async fn resolve(dir: &Path, revision: &str) -> Result<String, GitError> {
     if revision.is_empty() || revision.starts_with('-') {
         return Err(GitError::UnknownRevision(revision.to_owned()));
     }
@@ -547,6 +547,45 @@ pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
     )
     .await
     .map(PathBuf::from)
+}
+
+/// Whether `remote` has a tracking branch named `branch` in this checkout.
+pub async fn has_remote_branch(dir: &Path, remote: &str, branch: &str) -> bool {
+    let tracking = format!("refs/remotes/{remote}/{branch}");
+    line_in(dir, &["rev-parse", "--verify", "--quiet", &tracking])
+        .await
+        .is_ok()
+}
+
+/// Local branches, other than `except`, with commits that no tracking branch
+/// of `remote` has.
+pub async fn unpushed_branches(dir: &Path, remote: &str, except: &[String]) -> Vec<String> {
+    let Ok(names) = git_in(
+        dir,
+        None,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads"],
+    )
+    .await
+    else {
+        return Vec::new();
+    };
+    let not_remote = format!("--remotes={remote}");
+    let mut unpushed = Vec::new();
+    for name in String::from_utf8_lossy(&names).lines() {
+        if except.iter().any(|reviewed| reviewed == name) {
+            continue;
+        }
+        let branch = format!("refs/heads/{name}");
+        let ahead = line_in(
+            dir,
+            &["rev-list", "--max-count=1", &branch, "--not", &not_remote],
+        )
+        .await;
+        if ahead.is_ok_and(|commit| !commit.is_empty()) {
+            unpushed.push(name.to_owned());
+        }
+    }
+    unpushed
 }
 
 /// The full repository path of the remote.
