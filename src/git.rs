@@ -549,6 +549,18 @@ pub async fn hooks_dir(dir: &Path) -> Result<PathBuf, GitError> {
     .map(PathBuf::from)
 }
 
+/// The checkout's top-level directory.
+/// The commit `rev` names now, such as the branch pre-commit names for a
+/// push from a root commit.
+pub async fn commit(dir: &Path, rev: &str) -> Result<String, GitError> {
+    let rev = format!("{rev}^{{commit}}");
+    commit_sha(&line_in(dir, &["rev-parse", "--verify", "--end-of-options", &rev]).await?)
+}
+
+pub async fn top_level(dir: &Path) -> Result<String, GitError> {
+    line_in(dir, &["rev-parse", "--show-toplevel"]).await
+}
+
 /// The full repository path of the remote.
 pub async fn repository(remote: &str) -> Result<String, GitError> {
     Ok(remote_repository(remote).await?.full_name)

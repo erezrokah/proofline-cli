@@ -212,6 +212,12 @@ impl Checkout {
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", self.temporary.path().join("gitconfig"))
             .env_remove("PROOFLINE_HOOK");
+        // A suite run from a pre-commit hook must not read as a push.
+        for (name, _) in std::env::vars_os() {
+            if name.to_string_lossy().starts_with("PRE_COMMIT") {
+                command.env_remove(name);
+            }
+        }
     }
 
     async fn git(&self, args: &[&str]) -> String {
@@ -233,15 +239,26 @@ impl Checkout {
     }
 
     async fn proofline(&self, origin: &str, args: &[&str], stdin: &str) -> Output {
+        self.proofline_with(origin, args, stdin, &[]).await
+    }
+
+    async fn proofline_with(
+        &self,
+        origin: &str,
+        args: &[&str],
+        stdin: &str,
+        variables: &[(&str, &str)],
+    ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_proofline"));
+        self.environment(&mut command);
         command
+            .envs(variables.iter().copied())
             .env("PROOFLINE_TOKEN", TOKEN)
             .args(["--base-url", origin, "--org", ORG])
             .args(args)
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        self.environment(&mut command);
         let mut child = command.spawn().unwrap();
         let mut input = child.stdin.take().unwrap();
         tokio::io::AsyncWriteExt::write_all(&mut input, stdin.as_bytes())
@@ -368,6 +385,125 @@ async fn install_writes_only_its_own_scripts_and_uninstall_removes_only_them() {
     assert!(stderr(&husky).contains("proofline hook run pre-commit \"$@\""));
     assert!(!checkout.root().join(".husky").exists());
     assert_eq!(read(&checkout.hook("pre-commit")), None);
+}
+
+/// pre-commit, prek and lefthook rewrite the hook scripts, so install prints
+/// their configuration and writes nothing; husky runs plain scripts from its
+/// own directory, so install writes them there.
+#[tokio::test]
+async fn install_configures_each_hook_manager_where_it_reads_hooks() {
+    let unused = "http://127.0.0.1:9";
+    let checkout = Checkout::new().await;
+    let config = checkout.root().join(".pre-commit-config.yaml");
+    tokio::fs::write(&config, "repos: []\n").await.unwrap();
+    let output = checkout.proofline(unused, &["hooks", "install"], "").await;
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("configures pre-commit"), "{text}");
+    assert!(
+        text.contains("entry: proofline hook run pre-push\n"),
+        "{text}"
+    );
+    assert!(text.contains("stages: [pre-push]"), "{text}");
+    assert!(
+        text.contains("pre-commit install --hook-type pre-commit --hook-type pre-push"),
+        "{text}"
+    );
+    assert_eq!(read(&config).unwrap(), "repos: []\n");
+    assert!(read(&checkout.hook("pre-commit")).is_none());
+    assert!(read(&checkout.hook("pre-push")).is_none());
+    tokio::fs::remove_file(&config).await.unwrap();
+
+    let lefthook = checkout.root().join("lefthook.yml");
+    tokio::fs::write(&lefthook, "pre-commit:\n").await.unwrap();
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    let text = stderr(&output);
+    assert!(text.contains("configures lefthook"), "{text}");
+    assert!(
+        text.contains("run: proofline hook run pre-push {1} {2}\n      use_stdin: true"),
+        "{text}"
+    );
+    assert!(read(&checkout.hook("pre-push")).is_none());
+    tokio::fs::write(
+        &lefthook,
+        "pre-push:\n  commands:\n    proofline:\n      run: proofline hook run pre-push\n",
+    )
+    .await
+    .unwrap();
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    let text = stderr(&output);
+    assert!(text.contains("already runs Proofline"), "{text}");
+    assert!(text.contains("only with `use_stdin: true`"), "{text}");
+    tokio::fs::remove_file(&lefthook).await.unwrap();
+
+    // The snippet follows the config's own syntax.
+    let toml = checkout.root().join("lefthook.toml");
+    tokio::fs::write(&toml, "").await.unwrap();
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    let text = stderr(&output);
+    assert!(
+        text.contains(
+            "[pre-push.commands.proofline]\nrun = \"proofline hook run pre-push {1} {2}\"\nuse_stdin = true"
+        ),
+        "{text}"
+    );
+    tokio::fs::write(
+        &toml,
+        "[pre-push.commands.proofline]\nrun = \"proofline hook run pre-push {1} {2}\"\nuse_stdin = true\n",
+    )
+    .await
+    .unwrap();
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    let text = stderr(&output);
+    assert!(text.contains("already runs Proofline"), "{text}");
+    assert!(!text.contains("use_stdin"), "{text}");
+    tokio::fs::remove_file(&toml).await.unwrap();
+
+    // A script from before the manager was set up is still removed.
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(read(&checkout.hook("pre-push")).is_some());
+    tokio::fs::write(&config, "repos: []\n").await.unwrap();
+    let output = checkout
+        .proofline(unused, &["hooks", "uninstall", "--pre-push"], "")
+        .await;
+    let text = stderr(&output);
+    assert!(output.status.success(), "{text}");
+    assert!(text.contains("Removed the pre-push hook"), "{text}");
+    assert!(text.contains("Remove the Proofline entries"), "{text}");
+    assert!(read(&checkout.hook("pre-push")).is_none());
+    tokio::fs::remove_file(&config).await.unwrap();
+
+    let husky = checkout.root().join(".husky");
+    tokio::fs::create_dir_all(husky.join("_")).await.unwrap();
+    tokio::fs::write(husky.join("_/h"), "#!/usr/bin/env sh\n")
+        .await
+        .unwrap();
+    checkout
+        .git(&["config", "core.hooksPath", ".husky/_"])
+        .await;
+    let output = checkout
+        .proofline(unused, &["hooks", "install", "--pre-push"], "")
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    let script = read(&husky.join("pre-push")).unwrap();
+    assert!(script.contains("exec proofline hook run pre-push \"$@\""));
+    assert!(read(&husky.join("_/pre-push")).is_none());
+    let output = checkout
+        .proofline(unused, &["hooks", "uninstall", "--pre-push"], "")
+        .await;
+    assert!(output.status.success(), "{}", stderr(&output));
+    assert!(read(&husky.join("pre-push")).is_none());
 }
 
 #[tokio::test]
@@ -742,6 +878,112 @@ async fn each_pushed_branch_is_reviewed_against_the_commit_the_remote_has() {
             .unwrap()
             .contains("-fn main() { pushed() }")
     );
+}
+
+/// pre-commit and prek keep Git's ref lines from a pre-push hook and name the
+/// first pushed branch in their environment instead, with no arguments.
+#[tokio::test]
+async fn a_push_through_pre_commit_is_reviewed_from_its_environment() {
+    let checkout = Checkout::new().await;
+    let uploads = Uploads::default();
+    let origin = serve(uploads.clone(), "SERIOUS", false).await;
+    let head = checkout
+        .commit("orders.rs", "fn main() { pushed() }\n")
+        .await;
+    checkout
+        .git(&["config", "proofline.hook.pre-push.mode", "block"])
+        .await;
+    let push = [
+        ("PRE_COMMIT", "1"),
+        ("PRE_COMMIT_FROM_REF", checkout.base.as_str()),
+        ("PRE_COMMIT_TO_REF", head.as_str()),
+        ("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/main"),
+        ("PRE_COMMIT_REMOTE_BRANCH", "refs/heads/main"),
+        ("PRE_COMMIT_REMOTE_NAME", "origin"),
+        ("PRE_COMMIT_REMOTE_URL", "https://github.com/acme/web.git"),
+    ];
+    let output = checkout
+        .proofline_with(&origin, &["hook", "run", "pre-push"], "", &push)
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Proofline reviewed main"), "{text}");
+    assert!(
+        text.contains("blocked this push: a finding at or above SERIOUS"),
+        "{text}"
+    );
+    {
+        let uploads = uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0]["base_commit_sha"], checkout.base);
+        assert_eq!(uploads[0]["trigger_source"], "HOOK_PRE_PUSH");
+        assert!(
+            uploads[0]["patch"]
+                .as_str()
+                .unwrap()
+                .contains("+fn main() { pushed() }")
+        );
+    }
+
+    // A push from a root commit names only the branches: the local one is
+    // reviewed like a new branch.
+    uploads.lock().unwrap().clear();
+    let root = [
+        ("PRE_COMMIT", "1"),
+        ("PRE_COMMIT_LOCAL_BRANCH", "refs/heads/main"),
+        ("PRE_COMMIT_REMOTE_BRANCH", "refs/heads/main"),
+        ("PRE_COMMIT_REMOTE_NAME", "origin"),
+        ("PRE_COMMIT_REMOTE_URL", "https://github.com/acme/web.git"),
+    ];
+    let output = checkout
+        .proofline_with(&origin, &["hook", "run", "pre-push"], "", &root)
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("Proofline reviewed main"), "{text}");
+    {
+        let uploads = uploads.lock().unwrap();
+        assert_eq!(uploads.len(), 1);
+        assert_eq!(uploads[0]["base_commit_sha"], checkout.base);
+    }
+
+    // pre-commit names only the first ref, so a tag hides the branches
+    // pushed with it: a gap, never a clean push.
+    uploads.lock().unwrap().clear();
+    checkout
+        .git(&["config", "proofline.hook.pre-push.onIncomplete", "block"])
+        .await;
+    let tag = [
+        ("PRE_COMMIT", "1"),
+        ("PRE_COMMIT_FROM_REF", checkout.base.as_str()),
+        ("PRE_COMMIT_TO_REF", head.as_str()),
+        ("PRE_COMMIT_LOCAL_BRANCH", "refs/tags/v1"),
+        ("PRE_COMMIT_REMOTE_BRANCH", "refs/tags/v1"),
+        ("PRE_COMMIT_REMOTE_NAME", "origin"),
+    ];
+    let output = checkout
+        .proofline_with(&origin, &["hook", "run", "pre-push"], "", &tag)
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("passed only a tag"), "{text}");
+    assert!(uploads.lock().unwrap().is_empty());
+
+    // Run by hand or at another stage, pre-commit names no push: that is a
+    // gap, never a clean push.
+    let output = checkout
+        .proofline_with(
+            &origin,
+            &["hook", "run", "pre-push"],
+            "",
+            &[("PRE_COMMIT", "1")],
+        )
+        .await;
+    let text = stderr(&output);
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    assert!(text.contains("could not review this push"), "{text}");
+    assert!(text.contains("stages: [pre-push]"), "{text}");
+    assert!(uploads.lock().unwrap().is_empty());
 }
 
 /// Real pushes through the installed hook: the destination ref, not the

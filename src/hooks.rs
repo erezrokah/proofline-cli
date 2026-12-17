@@ -4,7 +4,9 @@
 //! the developer's exit policy. A review that did not complete is printed as
 //! not reviewed, never as clean.
 
-use std::path::Path;
+use std::fmt::Write as _;
+use std::io::IsTerminal as _;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, bail};
@@ -151,32 +153,232 @@ enum HookAction {
     },
 }
 
-pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
-    let here = Path::new(".");
-    match args.action {
-        HooksAction::Install(selection) => {
-            // Husky, lefthook and shared hook directories own their scripts.
-            if let Some(path) = git::config(here, "core.hooksPath").await? {
-                for hook in selection.hooks() {
-                    say(&format!(
-                        "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
-                        one_line(&path),
-                        hook.name(),
-                        hook.line()
-                    ));
-                }
-                return Ok(());
-            }
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                install(&dir, hook).await?;
+/// A tool that writes this repository's hook scripts itself, so a script
+/// written beside it would be replaced or never run.
+#[derive(Debug)]
+enum Manager {
+    /// pre-commit or prek, configured in this file.
+    PreCommit(PathBuf),
+    /// lefthook, configured in this file.
+    Lefthook(PathBuf),
+    /// Husky 9 runs each `NAME` script in this directory.
+    Husky(PathBuf),
+    /// Another `core.hooksPath`, such as a shared hooks directory.
+    HooksPath(String),
+}
+
+const PRE_COMMIT_CONFIGS: [&str; 2] = [".pre-commit-config.yaml", ".pre-commit-config.yml"];
+const LEFTHOOK_CONFIGS: [&str; 8] = [
+    "lefthook.yml",
+    ".lefthook.yml",
+    "lefthook.yaml",
+    ".lefthook.yaml",
+    "lefthook.toml",
+    ".lefthook.toml",
+    "lefthook.json",
+    ".lefthook.json",
+];
+
+async fn manager(here: &Path) -> anyhow::Result<Option<Manager>> {
+    if let Some(path) = git::config(here, "core.hooksPath").await? {
+        let dir = git::hooks_dir(here).await?;
+        // Husky 9 points Git at `.husky/_`, whose runner `h` calls `.husky/NAME`.
+        if dir.file_name().is_some_and(|name| name == "_")
+            && tokio::fs::try_exists(dir.join("h")).await.unwrap_or(false)
+            && let Some(parent) = dir.parent()
+        {
+            return Ok(Some(Manager::Husky(parent.to_owned())));
+        }
+        return Ok(Some(Manager::HooksPath(path)));
+    }
+    let root = PathBuf::from(git::top_level(here).await?);
+    let found = async |names: &[&str]| {
+        for name in names {
+            let path = root.join(name);
+            if tokio::fs::try_exists(&path).await.unwrap_or(false) {
+                return Some(path);
             }
         }
-        HooksAction::Uninstall(selection) => {
-            let dir = git::hooks_dir(here).await?;
-            for hook in selection.hooks() {
-                uninstall(&dir, hook).await?;
+        None
+    };
+    if let Some(path) = found(&PRE_COMMIT_CONFIGS).await {
+        return Ok(Some(Manager::PreCommit(path)));
+    }
+    Ok(found(&LEFTHOOK_CONFIGS).await.map(Manager::Lefthook))
+}
+
+/// The `repos:` entry that runs `hooks` under pre-commit or prek.
+fn pre_commit_entry(hooks: &[Hook]) -> String {
+    let mut entry = "  - repo: local\n    hooks:\n".to_owned();
+    for hook in hooks {
+        let name = hook.name();
+        let _ = write!(
+            entry,
+            "      - id: proofline-{name}\n\
+             \x20       name: Proofline\n\
+             \x20       entry: proofline hook run {name}\n\
+             \x20       language: system\n\
+             \x20       stages: [{name}]\n\
+             \x20       pass_filenames: false\n\
+             \x20       always_run: true\n\
+             \x20       require_serial: true\n\
+             \x20       verbose: true\n"
+        );
+    }
+    entry
+}
+
+/// The lefthook commands that run `hooks`, written in the syntax of the
+/// config at `path`. Without `use_stdin`, lefthook keeps Git's push input
+/// from a pre-push command.
+fn lefthook_entry(path: &Path, hooks: &[Hook]) -> String {
+    let format = path.extension().and_then(|extension| extension.to_str());
+    let mut entries = Vec::new();
+    for hook in hooks {
+        let name = hook.name();
+        let run = match hook {
+            Hook::PreCommit => "proofline hook run pre-commit",
+            Hook::PrePush => "proofline hook run pre-push {1} {2}",
+        };
+        let stdin = *hook == Hook::PrePush;
+        entries.push(match format {
+            Some("toml") => format!(
+                "[{name}.commands.proofline]\nrun = \"{run}\"{}",
+                if stdin { "\nuse_stdin = true" } else { "" }
+            ),
+            Some("json") => format!(
+                "\"{name}\": {{ \"commands\": {{ \"proofline\": {{ \"run\": \"{run}\"{} }} }} }}",
+                if stdin { ", \"use_stdin\": true" } else { "" }
+            ),
+            _ => format!(
+                "{name}:\n  commands:\n    proofline:\n      run: {run}{}",
+                if stdin { "\n      use_stdin: true" } else { "" }
+            ),
+        });
+    }
+    entries.join(if format == Some("json") { ",\n" } else { "\n" })
+}
+
+/// What to tell the developer when a manager owns the hooks; `None` when the
+/// manager runs plain scripts this CLI can write.
+async fn manager_hint(manager: &Manager, hooks: &[Hook]) -> anyhow::Result<Option<String>> {
+    let (path, tool, command) = match manager {
+        Manager::Husky(_) => return Ok(None),
+        Manager::HooksPath(path) => {
+            let lines: Vec<String> = hooks
+                .iter()
+                .map(|hook| {
+                    format!(
+                        "core.hooksPath is {}, so nothing was written. Add this line to its {} hook: {}",
+                        one_line(path),
+                        hook.name(),
+                        hook.line()
+                    )
+                })
+                .collect();
+            return Ok(Some(lines.join("\n")));
+        }
+        Manager::PreCommit(path) => (
+            path,
+            "pre-commit",
+            format!(
+                "pre-commit install {}",
+                hooks
+                    .iter()
+                    .map(|hook| format!("--hook-type {}", hook.name()))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+            ),
+        ),
+        Manager::Lefthook(path) => (path, "lefthook", "lefthook install".to_owned()),
+    };
+    let text = tokio::fs::read_to_string(path)
+        .await
+        .with_context(|| format!("could not read {}", path.display()))?;
+    let file = path.file_name().map_or_else(
+        || path.display().to_string(),
+        |name| name.to_string_lossy().into_owned(),
+    );
+    let missing: Vec<Hook> = hooks
+        .iter()
+        .copied()
+        .filter(|hook| !text.contains(&format!("proofline hook run {}", hook.name())))
+        .collect();
+    if missing.is_empty() {
+        let mut hint = format!(
+            "{file} already runs Proofline, so nothing was written. Run `{command}` if {tool} has not installed these hooks yet."
+        );
+        // Matches `use_stdin: true`, `use_stdin = true` and `"use_stdin": true`.
+        let compact: String = text
+            .chars()
+            .filter(|c| !c.is_whitespace() && *c != '"')
+            .collect();
+        if matches!(manager, Manager::Lefthook(_))
+            && hooks.contains(&Hook::PrePush)
+            && !compact.contains("use_stdin:true")
+            && !compact.contains("use_stdin=true")
+        {
+            hint.push_str(
+                "\nlefthook gives a pre-push command Git's push input only with `use_stdin: true`. Add it to the Proofline pre-push command, or Proofline cannot review a push.",
+            );
+        }
+        return Ok(Some(hint));
+    }
+    let (place, entry) = match manager {
+        Manager::PreCommit(_) => (" under `repos:`", pre_commit_entry(&missing)),
+        _ => ("", lefthook_entry(path, &missing)),
+    };
+    let prek = if matches!(manager, Manager::PreCommit(_)) {
+        " (prek takes the same command)"
+    } else {
+        ""
+    };
+    Ok(Some(format!(
+        "{file} configures {tool}, which owns this repository's Git hooks, so nothing was written. Add this{place}, then run `{command}`{prek}:\n{}",
+        entry.trim_end()
+    )))
+}
+
+pub(crate) async fn manage(args: HooksArgs) -> anyhow::Result<()> {
+    let here = Path::new(".");
+    let (selection, installing) = match &args.action {
+        HooksAction::Install(selection) => (selection, true),
+        HooksAction::Uninstall(selection) => (selection, false),
+    };
+    let hooks = selection.hooks();
+    let dir = match manager(here).await? {
+        Some(Manager::Husky(dir)) => dir,
+        Some(manager) if installing => {
+            if let Some(hint) = manager_hint(&manager, &hooks).await? {
+                say(&hint);
             }
+            return Ok(());
+        }
+        Some(Manager::PreCommit(path) | Manager::Lefthook(path)) => {
+            // Scripts from an install before the manager was set up still run
+            // until removed. Anything else in the directory is the manager's.
+            let native = git::hooks_dir(here).await?;
+            for hook in hooks {
+                if tokio::fs::read(native.join(hook.name()))
+                    .await
+                    .is_ok_and(|existing| existing == hook.script().as_bytes())
+                {
+                    uninstall(&native, hook).await?;
+                }
+            }
+            say(&format!(
+                "{} runs this repository's hooks. Remove the Proofline entries from it to stop Proofline's hooks.",
+                path.display()
+            ));
+            return Ok(());
+        }
+        _ => git::hooks_dir(here).await?,
+    };
+    for hook in hooks {
+        if installing {
+            install(&dir, hook).await?;
+        } else {
+            uninstall(&dir, hook).await?;
         }
     }
     Ok(())
@@ -191,6 +393,15 @@ async fn install(dir: &Path, hook: Hook) -> anyhow::Result<()> {
             hook.name(),
             path.display()
         )),
+        Ok(existing)
+            if String::from_utf8_lossy(&existing)
+                .contains(&format!("proofline hook run {}", hook.name())) =>
+        {
+            say(&format!(
+                "{} already runs Proofline, so it was left unchanged.",
+                path.display()
+            ));
+        }
         Ok(_) => say(&format!(
             "{} already exists, so it was left unchanged. Add this line to it: {}",
             path.display(),
@@ -357,11 +568,93 @@ fn pushed_refs(input: &str) -> anyhow::Result<Vec<PushedRef>> {
     Ok(refs)
 }
 
+/// The one push pre-commit and prek describe to a pre-push hook. They keep
+/// Git's ref lines from the hook and set these variables instead, for the
+/// first branch of the push only.
+#[derive(Debug, Default)]
+struct PreCommitPush {
+    from_ref: Option<String>,
+    to_ref: Option<String>,
+    local_branch: Option<String>,
+    remote_branch: Option<String>,
+    remote_name: Option<String>,
+    remote_url: Option<String>,
+}
+
+impl PreCommitPush {
+    fn from_env() -> Option<Self> {
+        let var = |name: &str| std::env::var(name).ok().filter(|value| !value.is_empty());
+        (var("PRE_COMMIT").as_deref() == Some("1")).then(|| Self {
+            from_ref: var("PRE_COMMIT_FROM_REF"),
+            to_ref: var("PRE_COMMIT_TO_REF"),
+            local_branch: var("PRE_COMMIT_LOCAL_BRANCH"),
+            remote_branch: var("PRE_COMMIT_REMOTE_BRANCH"),
+            remote_name: var("PRE_COMMIT_REMOTE_NAME"),
+            remote_url: var("PRE_COMMIT_REMOTE_URL"),
+        })
+    }
+}
+
+/// What a pre-push hook learns about the push.
+#[derive(Debug, PartialEq, Eq)]
+enum PushInput {
+    Refs(Vec<PushedRef>),
+    /// The hook manager kept the push from the hook, and how to fix that.
+    Hidden(&'static str),
+}
+
+/// Git's ref lines decide when the hook has them. `stdin` is `None` when it
+/// is a terminal, which Git never gives a pre-push hook: reading it would
+/// wait for the developer to type.
+fn push_input(
+    stdin: Option<&str>,
+    pre_commit: Option<&PreCommitPush>,
+) -> anyhow::Result<PushInput> {
+    if let Some(lines) = stdin.filter(|lines| !lines.trim().is_empty()) {
+        return pushed_refs(lines).map(PushInput::Refs);
+    }
+    if let Some(push) = pre_commit {
+        let not_a_push = PushInput::Hidden(
+            "pre-commit ran the hook without the pushed commits. Give the hook `stages: [pre-push]` and let `git push` run it",
+        );
+        let Some(remote_ref) = &push.remote_branch else {
+            return Ok(not_a_push);
+        };
+        // pre-commit names only the first ref of a push, even a tag, so the
+        // branches pushed with a tag cannot be seen.
+        if remote_ref.starts_with("refs/tags/") {
+            return Ok(PushInput::Hidden(
+                "pre-commit passed only a tag, so branches pushed with it cannot be reviewed. Push tags on their own",
+            ));
+        }
+        let (local, remote_sha) = match (&push.from_ref, &push.to_ref, &push.local_branch) {
+            // For a new branch, pre-commit names the parent of its first new commit.
+            (Some(from_ref), Some(to_ref), _) => (to_ref, from_ref.clone()),
+            // For a push from a root commit, prek names only the commit pushed
+            // and pre-commit only the branches.
+            (None, Some(to_ref), _) => (to_ref, "0".repeat(40)),
+            (None, None, Some(local_branch)) => (local_branch, "0".repeat(40)),
+            _ => return Ok(not_a_push),
+        };
+        return Ok(PushInput::Refs(vec![PushedRef {
+            remote_ref: remote_ref.clone(),
+            local_sha: local.clone(),
+            remote_sha,
+        }]));
+    }
+    if stdin.is_none() {
+        return Ok(PushInput::Hidden(
+            "Git's push input did not reach the hook. With lefthook, set `use_stdin: true` on the Proofline command",
+        ));
+    }
+    Ok(PushInput::Refs(Vec::new()))
+}
+
 /// What one hook reviews: the staged patch, or one pushed branch.
 #[derive(Debug)]
 struct Subject {
     label: String,
-    changes: Result<LocalChanges, git::GitError>,
+    changes: Result<LocalChanges, String>,
 }
 
 /// What one subject came to.
@@ -381,34 +674,61 @@ enum Report {
 }
 
 /// The subjects to review, and how many pushed branches were left out.
-async fn subjects(hook: Hook, here: &Path, remote: &str) -> anyhow::Result<(Vec<Subject>, usize)> {
+async fn subjects(
+    hook: Hook,
+    here: &Path,
+    remote: &str,
+    pre_commit: Option<&PreCommitPush>,
+) -> anyhow::Result<(Vec<Subject>, usize)> {
     match hook {
         Hook::PreCommit => Ok((
             vec![Subject {
                 label: "the staged changes".to_owned(),
-                changes: git::local_changes(here, remote, LocalSelection::Staged, None).await,
+                changes: git::local_changes(here, remote, LocalSelection::Staged, None)
+                    .await
+                    .map_err(|error| error.to_string()),
             }],
             0,
         )),
         Hook::PrePush => {
             let mut input = String::new();
-            tokio::io::stdin()
-                .read_to_string(&mut input)
-                .await
-                .context("could not read Git's pre-push input")?;
-            let pushed = pushed_refs(&input)?;
+            let terminal = std::io::stdin().is_terminal();
+            if !terminal {
+                tokio::io::stdin()
+                    .read_to_string(&mut input)
+                    .await
+                    .context("could not read Git's pre-push input")?;
+            }
+            let pushed = match push_input((!terminal).then_some(&*input), pre_commit)? {
+                PushInput::Refs(pushed) => pushed,
+                PushInput::Hidden(reason) => {
+                    let label = "this push".to_owned();
+                    return Ok((
+                        vec![Subject {
+                            label,
+                            changes: Err(reason.to_owned()),
+                        }],
+                        0,
+                    ));
+                }
+            };
             let skipped = pushed.len().saturating_sub(MAX_PUSH_REFS);
             let mut subjects = Vec::new();
             for pushed in pushed.into_iter().take(MAX_PUSH_REFS) {
-                let base = if is_zero(&pushed.remote_sha) {
-                    git::new_branch_base(here, remote, &pushed.local_sha).await
-                } else {
-                    Ok(pushed.remote_sha)
-                };
-                let changes = match base {
-                    Ok(base) => git::range_changes(here, &base, &pushed.local_sha).await,
-                    Err(error) => Err(error),
-                };
+                let changes = async {
+                    let local = match git::commit_sha(&pushed.local_sha) {
+                        Ok(sha) => sha,
+                        Err(_) => git::commit(here, &pushed.local_sha).await?,
+                    };
+                    let base = if is_zero(&pushed.remote_sha) {
+                        git::new_branch_base(here, remote, &local).await?
+                    } else {
+                        pushed.remote_sha
+                    };
+                    git::range_changes(here, &base, &local).await
+                }
+                .await
+                .map_err(|error| error.to_string());
                 subjects.push(Subject {
                     label: pushed
                         .remote_ref
@@ -441,15 +761,26 @@ pub(crate) async fn run(
     let here = Path::new(".");
     let settings = settings(here, hook).await?;
     let deadline = tokio::time::Instant::now() + settings.timeout;
+    let pre_commit = (hook == Hook::PrePush)
+        .then(PreCommitPush::from_env)
+        .flatten();
+    let pre_commit = pre_commit.as_ref();
     // Git passes a pre-push hook the remote's name and URL; the URL names the
     // repository even when the push goes to a URL rather than a remote.
-    let remote = args.first().map_or("origin", String::as_str);
+    let remote = args
+        .first()
+        .or_else(|| pre_commit.and_then(|push| push.remote_name.as_ref()))
+        .map_or("origin", String::as_str);
     let repository = RepositoryArgs {
-        repo: args.get(1).filter(|url| url.contains(':')).cloned(),
+        repo: args
+            .get(1)
+            .or_else(|| pre_commit.and_then(|push| push.remote_url.as_ref()))
+            .filter(|url| url.contains(':'))
+            .cloned(),
         source_provider,
         remote: remote.to_owned(),
     };
-    let (subjects, skipped) = subjects(hook, here, remote).await?;
+    let (subjects, skipped) = subjects(hook, here, remote, pre_commit).await?;
     let mut reports = Vec::new();
     let mut api: Option<Result<Api, String>> = None;
     for subject in subjects {
@@ -481,8 +812,8 @@ pub(crate) async fn run(
 
 /// The changes, once they are known to need a review and pass the local
 /// refusals that run before any upload.
-fn ready(changes: Result<LocalChanges, git::GitError>) -> Result<LocalChanges, Report> {
-    let changes = changes.map_err(|error| Report::Unreviewed(error.to_string()))?;
+fn ready(changes: Result<LocalChanges, String>) -> Result<LocalChanges, Report> {
+    let changes = changes.map_err(Report::Unreviewed)?;
     if changes.files() == 0 {
         return Err(Report::Nothing);
     }
@@ -873,6 +1204,83 @@ mod tests {
         assert_eq!(conclude(Hook::PrePush, &block, &[], 1), Verdict::Blocked);
         let warn = settings(Mode::Warn, Severity::Serious, Mode::Warn);
         assert_eq!(conclude(Hook::PrePush, &warn, &[], 1), Verdict::Done);
+    }
+
+    #[test]
+    fn a_push_reads_git_lines_then_pre_commit_and_never_waits_on_a_terminal() {
+        let (a, b, zero) = ("a".repeat(40), "b".repeat(40), "0".repeat(40));
+        let lines = format!("refs/heads/main {b} refs/heads/main {a}\n");
+        let main = |remote_sha: &str| PushedRef {
+            remote_ref: "refs/heads/main".to_owned(),
+            local_sha: b.clone(),
+            remote_sha: remote_sha.to_owned(),
+        };
+        let pre_commit = PreCommitPush {
+            from_ref: Some(a.clone()),
+            to_ref: Some(b.clone()),
+            remote_branch: Some("refs/heads/main".to_owned()),
+            ..PreCommitPush::default()
+        };
+        // Git's own lines name every branch, so they win when a manager passes them.
+        assert_eq!(
+            push_input(Some(&lines), Some(&PreCommitPush::default())).unwrap(),
+            PushInput::Refs(vec![main(&a)])
+        );
+        assert_eq!(
+            push_input(Some(""), Some(&pre_commit)).unwrap(),
+            PushInput::Refs(vec![main(&a)])
+        );
+        assert_eq!(
+            push_input(None, Some(&pre_commit)).unwrap(),
+            PushInput::Refs(vec![main(&a)])
+        );
+        // prek names the pushed commit of a push from a root commit, pre-commit
+        // only the branches.
+        let prek_root = PreCommitPush {
+            from_ref: None,
+            ..pre_commit
+        };
+        assert_eq!(
+            push_input(Some(""), Some(&prek_root)).unwrap(),
+            PushInput::Refs(vec![main(&zero)])
+        );
+        let root = PreCommitPush {
+            local_branch: Some("refs/heads/main".to_owned()),
+            remote_branch: Some("refs/heads/main".to_owned()),
+            ..PreCommitPush::default()
+        };
+        assert_eq!(
+            push_input(Some(""), Some(&root)).unwrap(),
+            PushInput::Refs(vec![PushedRef {
+                remote_ref: "refs/heads/main".to_owned(),
+                local_sha: "refs/heads/main".to_owned(),
+                remote_sha: zero,
+            }])
+        );
+        // A tag named first hides any branch pushed with it.
+        let tag = PreCommitPush {
+            remote_branch: Some("refs/tags/v1".to_owned()),
+            ..prek_root
+        };
+        assert!(matches!(
+            push_input(Some(""), Some(&tag)).unwrap(),
+            PushInput::Hidden(reason) if reason.contains("only a tag")
+        ));
+        // pre-commit run by hand, or at another stage, names no push.
+        assert!(matches!(
+            push_input(Some(""), Some(&PreCommitPush::default())).unwrap(),
+            PushInput::Hidden(reason) if reason.contains("stages: [pre-push]")
+        ));
+        // lefthook without use_stdin leaves the developer's terminal as input.
+        assert!(matches!(
+            push_input(None, None).unwrap(),
+            PushInput::Hidden(reason) if reason.contains("use_stdin: true")
+        ));
+        // Git runs the hook with no lines when the remote already has everything.
+        assert_eq!(
+            push_input(Some(""), None).unwrap(),
+            PushInput::Refs(Vec::new())
+        );
     }
 
     #[test]
